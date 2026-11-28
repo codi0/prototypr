@@ -516,7 +516,7 @@ class Validator {
 		$unsafe = preg_replace('/\s+/', '', $value); 
 		$unsafe = preg_match('/(onclick|onload|onerror|onmouse|onkey)|(script|alert|confirm)[\:\>\(]/iS', $unsafe);
 		//validation failed?
-		if($value !== filter_var($value, FILTER_SANITIZE_STRING, FILTER_FLAG_NO_ENCODE_QUOTES)) {
+		if($value !== $this->stripTags($value, false)) {
 			return ':label contains unsafe characters'; 
 		}
 	}
@@ -528,7 +528,22 @@ class Validator {
 		$unsafe = preg_replace('/\s+/', '', $value); 
 		$unsafe = preg_match('/(onclick|onload|onerror|onmouse|onkey)|(script|alert|confirm)[\:\>\(]/iS', $unsafe);
 		//filter input
-		return $unsafe ? '' : filter_var($value, FILTER_SANITIZE_STRING);
+		return $unsafe ? '' : $this->stripTags($value, true);
+	}
+
+	//The result the deprecated string-sanitising filter gave (it is deprecated
+	//since PHP 8.1), produced without it. That filter encoded quotes first,
+	//unless told not to, and then stripped tags treating "<" followed by white
+	//space as the start of a tag, which strip_tags() on its own does not. The
+	//look-ahead below makes strip_tags() see such a "<" as a tag. Checked
+	//against the filter itself on several hundred thousand generated strings.
+	//This is the same input filter as before, not output escaping.
+	protected function stripTags($value, $encodeQuotes) {
+		$value = (string) $value;
+		if($encodeQuotes) {
+			$value = str_replace([ "'", '"' ], [ '&#39;', '&#34;' ], $value);
+		}
+		return strip_tags(preg_replace('/<(?=\s)/', '<x', $value));
 	}
 
 	protected function ruleEquals($value, $compare='') {

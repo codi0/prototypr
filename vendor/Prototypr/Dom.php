@@ -193,7 +193,7 @@ class DomNode {
 			//loop through nodes
 			foreach($this->prepNodes($nodes) as $old) {
 				//get data
-				$hash = spl_object_hash($old->parentNode);
+				$hash = spl_object_id($old->parentNode);
 				//already processed?
 				if(isset($remove[$hash])) {
 					continue;

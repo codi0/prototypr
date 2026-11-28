@@ -27,7 +27,10 @@ class Proxy {
 		foreach($output as $k => $v) {
 			$$k = $v;
 		}
-		//return
+		if(array_key_exists($property, $this->__propPublic)
+			&& ($this->__callDepth || $this->__propPublic[$property])) {
+			return isset($this->__props[$property]);
+		}
 		return isset($target->$property);
 	}
 
@@ -44,13 +47,17 @@ class Proxy {
 		foreach($output as $k => $v) {
 			$$k = $v;
 		}
-		//unset property?
+		if(array_key_exists($property, $this->__propPublic)
+			&& ($this->__callDepth || $this->__propPublic[$property])) {
+			unset($this->__props[$property]);
+			return;
+		}
 		if(isset($target->$property)) {
 			unset($target->$property);
 		}
 	}
 
-	public function __get($property) {
+	public function &__get($property) {
 		//input vars
 		$input = [
 			'target' => $this->__target(),
@@ -63,9 +70,26 @@ class Proxy {
 		foreach($output as $k => $v) {
 			$$k = $v;
 		}
-		//property exists?
+		if(array_key_exists($property, $this->__propPublic)
+			&& $this->__callDepth) {
+			return $this->__props[$property];
+		}
 		if(property_exists($target, $property)) {
+			//Keep reference semantics for an ordinary public property, but do not
+			//try to return an unset/inaccessible target property by reference. In
+			//that case PHP dispatches the target's __get(), and taking a reference
+			//to that by-value result raises "Indirect modification of overloaded
+			//property ... has no effect" on the first lazy-model property read.
+			$ref = new \ReflectionProperty($target, $property);
+			if(!$ref->isPublic() || !$ref->isInitialized($target)) {
+				$value = $target->$property;
+				return $value;
+			}
 			return $target->$property;
+		}
+		if(array_key_exists($property, $this->__propPublic)
+			&& $this->__propPublic[$property]) {
+			return $this->__props[$property];
 		}
 		//not found
 		throw new \Exception("Property $property not found");
@@ -85,7 +109,11 @@ class Proxy {
 		foreach($output as $k => $v) {
 			$$k = $v;
 		}
-		//set property
+		if(array_key_exists($property, $this->__propPublic)
+			&& ($this->__callDepth || $this->__propPublic[$property])) {
+			$this->__props[$property] = $value;
+			return;
+		}
 		$target->$property = $value;
 	}
 
@@ -96,7 +124,7 @@ class Proxy {
 			'action' => 'call',
 			'method' => $method,
 			'args' => $args,
-			'callback' => isset($this->__calls[$method]) ? $this->__calls[$method] : null,
+			'callback' => $this->__extendCallback($method),
 		];
 		//call proxy event
 		$output = $this->__event($input);
@@ -119,6 +147,11 @@ class Proxy {
 		}
 		//not found
 		throw new \Exception("Method $method not found");
+	}
+
+	//Has the target been loaded yet? False while it is still the closure that would load it.
+	public function __resolved() {
+		return !($this->__target instanceof \Closure);
 	}
 
 	public function __target() {

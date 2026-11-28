@@ -67,6 +67,33 @@ class Utils {
 		return $arr;
 	}
 
+	public static function mergeArrays(array $arr, array $add) {
+		//loop through additions
+		foreach($add as $k => $v) {
+			//append numeric values
+			if(is_int($k)) {
+				if(!in_array($v, $arr, true)) {
+					$arr[] = $v;
+				}
+				continue;
+			}
+			//new value?
+			if(!array_key_exists($k, $arr)) {
+				$arr[$k] = $v;
+				continue;
+			}
+			//merge arrays?
+			if(is_array($arr[$k]) && is_array($v)) {
+				$arr[$k] = self::mergeArrays($arr[$k], $v);
+				continue;
+			}
+			//replace scalar
+			$arr[$k] = $v;
+		}
+		//return
+		return $arr;
+	}
+
 	public static function updatePlaceholders($val, $arr, $leftSep, $rightSep) {
 		//is string?
 		if($val && is_string($val)) {

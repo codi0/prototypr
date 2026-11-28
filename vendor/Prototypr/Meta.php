@@ -77,7 +77,7 @@ class Meta {
 		return $res;
 	}
 
-	public static function closure($callable, $thisArg=null) {
+	public static function closure($callable, $thisArg=null, $scope=null) {
 		//is closure?
 		if(!($callable instanceof \Closure)) {
 			//get reflection object
@@ -103,8 +103,10 @@ class Meta {
 			eval('$callable = ' . implode(PHP_EOL, $lines) . ';');
 		}
 		//bind $this?
-		if($thisArg) {
-			$callable = \Closure::bind($callable, $thisArg, $thisArg);
+		//not a static closure: it has no $this, and binding one is deprecated
+		//from PHP 8.5 and returns null
+		if($thisArg && !(new \ReflectionFunction($callable))->isStatic()) {
+			$callable = \Closure::bind($callable, $thisArg, $scope ?: $thisArg);
 		}
 		//return
 		return $callable;
@@ -176,8 +178,9 @@ class Meta {
 		}
 		//set default value
 		if($ref instanceof \ReflectionProperty) {
-			$res['value'] = $ref->getDeclaringClass()->getDefaultProperties()[$ref->getName()];
-			$res['type'] = $ref->hasType() ? $ref->getType()->getName() : getType($res['value']);
+			$defaults = $ref->getDeclaringClass()->getDefaultProperties();
+			$res['value'] = array_key_exists($ref->getName(), $defaults) ? $defaults[$ref->getName()] : null;
+			$res['type'] = self::typeName($ref->getType(), $res['value']);
 		}
 		//set params?
 		if(method_exists($ref, 'getParameters')) {
@@ -186,12 +189,12 @@ class Meta {
 			//loop through array
 			foreach($ref->getParameters() as $param) {
 				//default value
-				$defVal = $param->isOptional() ? $param->getDefaultValue() : NULL;
+				$defVal = $param->isDefaultValueAvailable() ? $param->getDefaultValue() : NULL;
 				//create array
 				$res['params'][$param->getName()] = [
 					'required' => !$param->isOptional(),
 					'value' => $defVal,
-					'type' => $param->hasType() ? $param->getType()->getName() : getType($defVal),
+					'type' => self::typeName($param->getType(), $defVal),
 					'ref' => $param,
 				];
 			}
@@ -215,6 +218,13 @@ class Meta {
 		$res['ref'] = $ref;
 		//return
 		return $res;
+	}
+
+	protected static function typeName($type, $value=null) {
+		if(!$type) {
+			return getType($value);
+		}
+		return method_exists($type, 'getName') ? $type->getName() : (string) $type;
 	}
 
 }

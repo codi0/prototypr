@@ -22,10 +22,12 @@ namespace Prototypr {
 		private $_startTime = 0;
 		private $_hasRun = false;
 		private $_classCache = [];
+		private $_serverErrorLogged = false;
 
 		private $config = [];
 		private $cron = [];
 		private $events = [];
+		private $modules = [];
 		private $routes = [];
 		private $services = [];
 		private $servicesLoading = [];
@@ -68,6 +70,22 @@ namespace Prototypr {
 			$formatDir = function($dir) {
 				return str_replace("\\", "/", $dir);
 			};
+			//helper: load config dir
+			$loadConfigDir = function($dir) {
+				$config = [];
+				if(!is_dir($dir)) {
+					return $config;
+				}
+				foreach(glob(rtrim($dir, '/') . '/*.php') ?: [] as $file) {
+					$parts = explode('.', pathinfo($file, PATHINFO_FILENAME), 2);
+					$fileEnv = isset($parts[1]) ? $parts[1] : 'global';
+					$conf = include($file);
+					if($conf && is_array($conf)) {
+						$config[$fileEnv] = array_merge($config[$fileEnv] ?? [], $conf);
+					}
+				}
+				return $config;
+			};
 			//check for constants
 			foreach([ 'env', 'debug', 'base_dir' ] as $k) {
 				//get const name
@@ -83,7 +101,7 @@ namespace Prototypr {
 				}
 			}
 			//base vars
-            $isCli = php_sapi_name() === 'cli' || defined('STDIN');
+			$isCli = php_sapi_name() === 'cli' || defined('STDIN');
 			$scriptDir = $formatDir(dirname($_SERVER['SCRIPT_FILENAME']));
 			$incFrom = explode('/vendor/', $formatDir(dirname(array_reverse(get_included_files())[1])))[0];
 			$baseUrl = isset($opts['config']['base_url']) ? $opts['config']['base_url'] : '';
@@ -187,6 +205,8 @@ namespace Prototypr {
 				'instance' => 'default',
 				'namespace' => 'App',
 				'version' => null,
+				'version_scoped' => false,
+				'scope' => '',
 				'theme' => null,
 				'annotations' => false,
 				'log_http_errors' => true,
@@ -205,28 +225,10 @@ namespace Prototypr {
 			if($this->config['included']) {
 				$this->config['autorun'] = null;
 			}
-			//config file store
-			$configFiles = [];
-			//check config directory for matches
-			foreach(glob($this->config['config_dir'] . '/*.php') as $file) {
-				//look for env
-				$parts = explode('.', pathinfo($file, PATHINFO_FILENAME), 2);
-				$env = isset($parts[1]) ? $parts[1] : 'global';
-				//add file
-				$configFiles[] = [ $env, $file ];
-			}
+			//load app config files
+			$configFiles = $loadConfigDir($this->config['config_dir']);
 			//merge global config files
-			foreach($configFiles as $file) {
-				//env match?
-				if($file[0] === 'global') {
-					//include file
-					$conf = include($file[1]);
-					//merge config?
-					if($conf && is_array($conf)) {
-						$this->config = array_merge($this->config, $conf);
-					}
-				}
-			}
+			$this->config = array_merge($this->config, $configFiles['global'] ?? []);
 			//check allowed hosts?
 			if($domain && $this->config['allowed_hosts']) {
 				//valid host?
@@ -250,25 +252,28 @@ namespace Prototypr {
 			}
 			//bad request?
 			if(!$domain) {
-				http_response_code(400);
-				die();
+				//is cli?
+				if($isCli) {
+					fwrite(STDERR, "Prototypr: no recognised host. Pass -baseUrl=https://<a host listed in allowed_hosts>/ and try again.\n");
+					exit(1);
+				} else {
+					http_response_code(400);
+					if(!headers_sent()) {
+						header('Content-Type: text/plain; charset=utf-8');
+					}
+					echo 'Bad Request: this host name is not configured for this application.';
+					die();
+				}
 			}
 			//set default env?
 			if(!$this->config['env']) {
 				$this->config['env'] = 'prod';
 			}
 			//merge env config files
-			foreach($configFiles as $file) {
-				//env match?
-				if($file[0] === $this->config['env']) {
-					//include file
-					$conf = include($file[1]);
-					//merge config?
-					if($conf && is_array($conf)) {
-						$this->config = array_merge($this->config, $conf);
-					}
-				}
-			}
+			$this->config = array_merge(
+				$this->config,
+				$configFiles[$this->config['env']] ?? []
+			);
 			//merge env local config?
 			if(isset($opts["config." . $this->config['env']])) {
 				$this->config = array_merge($this->config, $opts["config." . $this->config['env']]);
@@ -282,9 +287,20 @@ namespace Prototypr {
 			ini_set('display_errors', 0);
 			ini_set('display_startup_errors', 0);
 			//exception handler
-			set_exception_handler([ $this, 'logException' ]);
+			set_exception_handler($this->bind(function($e) {
+				//An uncaught exception ends the request, so it is a server error.
+				if(!headers_sent()) {
+					http_response_code(500);
+				}
+				$this->_serverErrorLogged = true;
+				$this->logException($e);
+			}));
 			//error handler
 			set_error_handler($this->bind(function($type, $message, $file, $line) {
+				//Check current error_reporting level. Returning false hands it back to PHP.
+				if(!(error_reporting() & $type)) {
+					return false;
+				}
 				$this->logException(new \ErrorException($message, 0, $type, $file, $line));
 			}));
 			//fatal error handler
@@ -293,11 +309,20 @@ namespace Prototypr {
 				$error = error_get_last();
 				$httpCode = http_response_code();
 				//log php exception?
-				if($error && in_array($error['type'], [ E_ERROR, E_CORE_ERROR ])) {
-					$this->logException(new \ErrorException($error['message'], 0, $error['type'], $error['file'], $error['line']));
+				if($error && in_array($error['type'], [ E_ERROR, E_PARSE, E_CORE_ERROR, E_COMPILE_ERROR ], true)) {
+					$this->_serverErrorLogged = true;
+					//PHP has already written shutdown fatals to its native error log.
+					//Still run Prototypr's error hook/private log and display handling,
+					//but do not mirror the same fatal to the native log a second time
+					//when PHP's own error logging is enabled.
+					$this->writeException(
+						new \ErrorException($error['message'], 0, $error['type'], $error['file'], $error['line']),
+						true,
+						!ini_get('log_errors')
+					);
 				}
 				//log server error?
-				if(is_numeric($httpCode) && ($httpCode < 100 || $httpCode >= 500)) {
+				if(!$this->_serverErrorLogged && is_numeric($httpCode) && ($httpCode < 100 || $httpCode >= 500)) {
 					//build error message
 					$errMsg = 'HTTP SERVER: Unexpected response code ' . $httpCode . ' | ' . $this->config['method'] . ' ' . $this->config['url'];
 					//app log error
@@ -337,21 +362,21 @@ namespace Prototypr {
 				eval("class $facadeClass { use " . __NAMESPACE__ . "\FacadeTrait; }");
 				$facadeClass::setInstance($this);
 			}
+			//get module defs
+			$moduleNames = [];
+			$moduleDefs = $this->config['modules'];
 			//loop through modules
 			foreach(glob($this->config['modules_dir'] . '/*', GLOB_ONLYDIR) as $dir) {
-				//get whitelist?
-				if(!isset($whitelist)) {
-					$whitelist = $this->config['modules'];
-					$this->config['modules'] = [];
-				}
 				//set vars
 				$match = [];
 				$name = basename($dir);
-				$meta = isset($whitelist[$name]) ? $whitelist[$name] : [];
-				//whitelist match?
-				if($whitelist && !isset($whitelist[$name]) && !in_array($name, $whitelist)) {
+				$meta = (isset($moduleDefs[$name]) && is_array($moduleDefs[$name])) ? $moduleDefs[$name] : [];
+				//disabled module?
+				if(($meta['enabled'] ?? null) === false) {
 					continue;
 				}
+				//remove reserved meta for isMatch
+				unset($meta['enabled'], $meta['version'], $meta['scoped']);
 				//text-based matches
 				foreach($meta as $k => $v) {
 					if($k && $v) {
@@ -360,19 +385,41 @@ namespace Prototypr {
 				}
 				//can load module?
 				if(!$match || $this->isMatch($match)) {
-					$this->module($name);
+					$moduleNames[] = $name;
 				}
+			}
+			//merge module config
+			$moduleConfig = [];
+			$moduleEnv = $this->config['env'];
+			//global config
+			foreach($moduleNames as $name) {
+				$configDir = $this->config['modules_dir'] . '/' . $name . '/config';
+				$moduleConfig[$name] = $loadConfigDir($configDir);
+				$this->config = Utils::mergeArrays($this->config, $moduleConfig[$name]['global'] ?? []);
+			}
+			//env config
+			foreach($moduleNames as $name) {
+				$this->config = Utils::mergeArrays($this->config, $moduleConfig[$name][$moduleEnv] ?? []);
+			}
+			//bootstrap modules
+			foreach($moduleNames as $name) {
+				$this->module($name);
 			}
 			//loaded event
 			$this->event('app.loaded');
-			//upgrade event?
+			//check app version?
 			if($newV = $this->config['version']) {
+				$versionKey = 'version';
+				$scope = trim((string) ($this->config['scope'] ?? ''), '/');
+				if($scope && !empty($this->config['version_scoped'])) {
+					$versionKey = 'version/' . $scope;
+				}
 				//get cached version
-				$oldV = $this->cache('version');
-				//new version found?
-				if(!$oldV || $newV > $oldV) {
+				$oldV = $this->cache($versionKey);
+				//has new version?
+				if(!$oldV || version_compare((string) $newV, (string) $oldV, '>')) {
 					$this->event('app.upgrade', $oldV, $newV);
-					$this->cache('version', $newV);
+					$this->cache($versionKey, $newV);
 				}
 			}
 			//auto run now?
@@ -457,8 +504,8 @@ namespace Prototypr {
 		}
 
 		public function bind($callable, $thisArg = null) {
-			//bind closure?
-			if($callable instanceof \Closure) {
+			//A static closure has no $this to bind, and is deprecated from PHP 8.5.
+			if($callable instanceof \Closure && !(new \ReflectionFunction($callable))->isStatic()) {
 				$thisArg = $thisArg ?: $this;
 				$callable = \Closure::bind($callable, $thisArg, $thisArg);
 			}
@@ -521,7 +568,9 @@ namespace Prototypr {
 			$path = $path ?: '';
 			$baseDir = $this->config['base_dir'];
 			$modulesDir = $this->config['modules_dir'];
-			$moduleNames = array_keys($this->config['modules']);
+			$moduleNames = array_keys(array_filter($this->modules, function($module) {
+				return $module !== false;
+			}));
 			//check calling module?
 			if(empty($opts['module'])) {
 				//get caller
@@ -689,44 +738,74 @@ namespace Prototypr {
 
 		public function module($name) {
 			//already loaded?
-			if(!array_key_exists($name, $this->config['modules'])) {
-				//set vars
-				$vendor = false;
-				$prev = $this->config['module_loading'];
-				$dir = $this->config['modules_dir'] . '/' . $name;
-				//valid module?
-				if(!is_dir($dir)) {
-					throw new \Exception("Module $name does not exist");
-				}
-				//update loading value
-				$this->config['module_loading'] = $name;
-				//cache module
-				$this->config['modules'][$name] = null;
-				//add vendor dir?
-				if(is_dir($dir . '/vendor')) {
-					array_unshift($this->config['vendor_dirs'], $dir . '/vendor');
-					$vendor = true;
-				}
-				//bootstrap module?
-				if(is_file($dir . '/module.php')) {
-					//create closure
-					$moduleFn = $this->bind(function($__file) {
-						return require_once($__file);
-					});
-					//has return statement?
-					if($ret = $moduleFn($dir . '/module.php')) {
-						$this->config['modules'][$name] = $ret;
-					}
-					//remove vendor dir?
-					if($vendor && $ret === false) {
-						array_shift($this->config['vendor_dirs']);
-					}
-				}
-				//reset loading value
-				$this->config['module_loading'] = $prev;
+			if(array_key_exists($name, $this->modules)) {
+				return $this->modules[$name];
 			}
+			//set vars
+			$ret = null;
+			$vendor = false;
+			$prev = $this->config['module_loading'];
+			$dir = $this->config['modules_dir'] . '/' . $name;
+			$modFile = $dir . '/module.php';
+			$vendorDir = $dir . '/vendor';
+			$moduleDef = $this->config("modules.$name") ?: [];
+			//disabled module?
+			if(($moduleDef['enabled'] ?? null) === false) {
+				return false;
+			}
+			//valid module?
+			if(!is_dir($dir)) {
+				throw new \Exception("Module $name does not exist");
+			}
+			//update loading value
+			$this->config['module_loading'] = $name;
+			//cache module
+			$this->modules[$name] = null;
+			//add vendor dir?
+			if(is_dir($vendorDir)) {
+				array_unshift($this->config['vendor_dirs'], $vendorDir);
+				$vendor = true;
+			}
+			//bootstrap module?
+			if(is_file($modFile)) {
+				//create closure
+				$moduleFn = $this->bind(function($__file) {
+					return require_once($__file);
+				});
+				//load module
+				$ret = $this->modules[$name] = $moduleFn($modFile);
+			}
+			//disabled module?
+			if($ret === false) {
+				//remove vendor?
+				if($vendor) {
+					$key = array_search($vendorDir, $this->config['vendor_dirs'], true);
+					if($key !== false) {
+						unset($this->config['vendor_dirs'][$key]);
+						$this->config['vendor_dirs'] = array_values($this->config['vendor_dirs']);
+					}
+				}
+			} else {
+				//check module version?
+				if($newV = ($moduleDef['version'] ?? null)) {
+					//get cached version
+					$versionKey = 'version/modules/' . $name;
+					$scope = trim((string) ($this->config['scope'] ?? ''), '/');
+					if(!empty($moduleDef['scoped']) && $scope) {
+						$versionKey = 'version/modules/' . $name . '/' . $scope;
+					}
+					$oldV = $this->cache($versionKey);
+					//has new version?
+					if(!$oldV || version_compare((string) $newV, (string) $oldV, '>')) {
+						$this->event('module.upgrade', $name, $oldV, $newV);
+						$this->cache($versionKey, $newV);
+					}
+				}
+			}
+			//reset loading value
+			$this->config['module_loading'] = $prev;
 			//return
-			return $this->config['modules'][$name];
+			return $this->modules[$name];
 		}
 
 		public function service($name, $obj='%%null%%') {
@@ -842,48 +921,64 @@ namespace Prototypr {
 		}
 
 		public function event($name, $params='%%null%%', $remove=false) {
+			//Helper: convert params to key
+			$createKeyFn = function($callback) {
+				if(is_string($callback)) {
+					return 'string:' . $callback;
+				}
+				if(is_object($callback)) {
+					return 'callable:' . spl_object_id($callback);
+				}
+				[ $target, $method ] = $callback;
+				if(is_object($target)) {
+					return 'method:' . spl_object_id($target) . '::' . $method;
+				}
+				return 'static:' . $target . '::' . $method;
+			};
 			//set array?
 			if(!isset($this->events[$name])) {
 				$this->events[$name] = [];
 			}
 			//add/remove event?
 			if(is_callable($params)) {
-				//generate key
-				$key = md5(serialize(spl_object_hash((object) $params)));
-				//add event?
-				if(!$remove) {
-					$this->events[$name][$key] = $this->bind($params);
+				//valid key?
+				if(!$key = $createKeyFn($params)) {
+					return false;
 				}
-				//remove event?
-				if($remove && isset($this->events[$name][$key])) {
+				if($remove) {
 					unset($this->events[$name][$key]);
+				} else {
+					//keep the original callable alive when bind() creates a new closure.
+					$this->events[$name][$key] = [
+						'original' => $params,
+						'bound' => $this->bind($params),
+					];
 				}
 				//return
 				return true;
 			}
-			//get params
-			if($params !== '%%null%%') {
+			//has params?
+			if($hasParams = ($params !== '%%null%%')) {
 				$params = func_get_args();
 				array_shift($params);
+				$res = $params[0];
 			} else {
 				$params = [];
+				$res = null;
 			}
 			//execute event
-			foreach($this->events[$name] as $fn) {
+			foreach($this->events[$name] as $listener) {
 				//call function
-				$res = call_user_func_array($fn, $params);
-				//stop here?
-				if($res === false) {
-					$params = null;
-					break;
-				}
-				//update params?
-				if($res !== null) {
-					$params[0] = $res;
+				$tmp = call_user_func_array($listener['bound'], $params);
+				//cache result?
+				if($hasParams) {
+					if($tmp !== null) {
+						$res = $params[0] = $tmp;
+					}
 				}
 			}
 			//return
-			return $params ? $params[0] : null;
+			return $res;
 		}
 
 		public function route($route, $callback=null, $isPrimary=false) {
@@ -962,6 +1057,21 @@ namespace Prototypr {
 		}
 
 		public function log($name, $data='%%null%%') {
+			return $this->writeLog($name, $data, true);
+		}
+
+		protected function writeLog($name, $data='%%null%%', $nativeError=true) {
+			//Errors are application-level operational signals as well as private
+			//Prototypr logs. Mirror them to PHP's configured error_log so host-level
+			//monitoring can observe one canonical stream. Do this before adding the
+			//private-log timestamp; PHP owns formatting of its native log.
+			if($name === 'errors' && $nativeError && $data !== '%%null%%') {
+				$nativeData = is_scalar($data) ? (string) $data : json_encode($data, JSON_UNESCAPED_SLASHES|JSON_UNESCAPED_UNICODE);
+				if($nativeData === false) {
+					$nativeData = print_r($data, true);
+				}
+				error_log($nativeData);
+			}
 			//add date prefix?
 			if($data !== '%%null%%' && is_string($data)) {
 				$data = '[' . date('Y-m-d H:i:s') . '] ' . $data;
@@ -984,7 +1094,21 @@ namespace Prototypr {
 				'expiry' => 0,
 			], $opts);
 			//add base path?
-			if(strpos($path, '/') !== 0 && strpos($path, ':') === false) {
+			//absolute paths (unix root, windows drive or stream wrapper) are used as given;
+			//every other key must resolve inside cache_dir
+			if(strpos($path, '/') !== 0 && !preg_match('/^(?:[a-zA-Z]:[\\\\\/]|[a-zA-Z][a-zA-Z0-9+.\-]*:\/\/)/', $path)) {
+				//resolve dot segments
+				$depth = 0;
+				foreach(explode('/', str_replace('\\', '/', $path)) as $seg) {
+					if($seg === '..') {
+						$depth--;
+					} else if($seg !== '' && $seg !== '.') {
+						$depth++;
+					}
+					if($depth < 0) {
+						throw new \Exception("Cache key resolves outside cache directory");
+					}
+				}
 				$path = $this->config['cache_dir'] . '/' . $path;
 			}
 			//add ext?
@@ -1156,8 +1280,9 @@ namespace Prototypr {
 			if(!$context || $context === 'raw') {
 				return $value;
 			}
-			//is callable?
-			if(is_callable($context)) {
+			//is callable? The named contexts are handled below and never as a function:
+			//a global html(), attr() or js() defined by any plugin used to take over escaping.
+			if(!in_array($context, [ 'html', 'attr', 'js' ], true) && is_callable($context)) {
 				return call_user_func($context, $value);
 			}
 			//is recursive?
@@ -1264,6 +1389,7 @@ namespace Prototypr {
 			//set vars
 			$status = 0;
 			$response = '';
+			$timedOut = false;
 			//heloer: parse headers
 			$parseHeaders = function($headers) {
 				//convert to array?
@@ -1334,7 +1460,12 @@ namespace Prototypr {
 				'host' => '',
 				'path' => '/',
 				'query' => '',
-			], parse_url($opts['url']));
+			], parse_url($opts['url']) ?: []);
+			//nothing to connect to? (parse_url() returns false on a malformed url)
+			if(!$parse['host']) {
+				$this->log('errors', 'HTTP CLIENT: Invalid url | ' . $opts['method'] . ' ' . $opts['url']);
+				return '';
+			}
 			//is ssl?
 			if(in_array($parse['scheme'], [ 'ssl', 'https' ])) {
 				$parse['scheme'] = 'ssl';
@@ -1377,7 +1508,12 @@ namespace Prototypr {
 					//get meta data
 					$info = stream_get_meta_data($fp);
 					//has timed out?
-					if($line === false || $info['timed_out']) {
+					if($info['timed_out']) {
+						$timedOut = true;
+						break;
+					}
+					//nothing more to read?
+					if($line === false) {
 						break;
 					}
 					//add to response
@@ -1385,6 +1521,12 @@ namespace Prototypr {
 				}
 				//close
 				fclose($fp);
+			}
+			//A read that timed out has only part of the response. It used to be returned as if
+			//complete, typically a 200 with an empty or cut-off body. Treat it as no response.
+			if($timedOut) {
+				$this->log('errors', 'HTTP CLIENT: Timed out after ' . $opts['timeout'] . 's | ' . $opts['method'] . ' ' . $opts['url']);
+				return '';
 			}
 			//parse response?
 			if($response) {
@@ -1399,13 +1541,47 @@ namespace Prototypr {
 				}
 				//parse headers
 				$headers = $parseHeaders($headers);
+				//shorter than the server said it would be? Then the connection dropped part-way.
+				if(isset($headers['content-length']) && is_numeric($headers['content-length']) && strlen((string) $body) < (int) $headers['content-length']) {
+					$this->log('errors', 'HTTP CLIENT: Incomplete response (' . strlen((string) $body) . ' of ' . (int) $headers['content-length'] . ' bytes) | ' . $opts['method'] . ' ' . $opts['url']);
+					return '';
+				}
 				//auto redirect?
 				if($status == 301 || $status == 302) {
 					//can follow?
 					if(isset($headers['location'])) {
 						//within max redirects?
 						if($redirects < $opts['max_redirects']) {
-							return $this->http($headers['location'], $opts, ++$redirects);
+							//resolve a relative location against the url just requested
+							$location = $headers['location'];
+							if(!preg_match('/^[a-z][a-z0-9+.\-]*:\/\//i', $location)) {
+								$origin = (in_array($parse['scheme'], [ 'ssl' ]) ? 'https' : 'http') . '://' . $parse['host'] . (in_array($parse['port'], [ 80, 443 ]) ? '' : ':' . $parse['port']);
+								if(strpos($location, '//') === 0) {
+									$location = (in_array($parse['scheme'], [ 'ssl' ]) ? 'https:' : 'http:') . $location;
+								} else if(strpos($location, '/') === 0) {
+									$location = $origin . $location;
+								} else {
+									$location = $origin . rtrim(dirname($parse['path'] ?: '/'), '/') . '/' . $location;
+								}
+							}
+							//The location is the complete next url: the original query string is not added again.
+							$next = $opts;
+							$next['query'] = [];
+							//Credentials were given for the host that was asked, and stay there. They used to
+							//be sent to wherever the redirect pointed, and over plain http after an https request.
+							$to = parse_url($location) ?: [];
+							$fromScheme = ($parse['scheme'] === 'ssl') ? 'https' : 'http';
+							$toSchemeRaw = isset($to['scheme']) ? strtolower($to['scheme']) : '';
+							$toScheme = in_array($toSchemeRaw, [ 'https', 'ssl' ], true) ? 'https' : (in_array($toSchemeRaw, [ 'http', 'tcp' ], true) ? 'http' : $toSchemeRaw);
+							$toHost = isset($to['host']) ? strtolower($to['host']) : '';
+							$toPort = isset($to['port']) ? (int) $to['port'] : ($toScheme === 'https' ? 443 : 80);
+							//Credentials stay only on the exact origin: scheme, host and effective
+							//port must all match. A same-host redirect to another port is another
+							//service and must not inherit Authorization or cookies.
+							if($toScheme !== $fromScheme || $toHost !== strtolower($parse['host']) || $toPort !== (int) $parse['port']) {
+								unset($next['headers']['authorization'], $next['headers']['cookie'], $next['headers']['proxy-authorization']);
+							}
+							return $this->http($location, $next, ++$redirects);
 						}
 					}
 				}
@@ -1922,6 +2098,10 @@ namespace Prototypr {
 		}
 
 		public function logException($e, $display=true) {
+			return $this->writeException($e, $display, true);
+		}
+
+		protected function writeException($e, $display=true, $nativeError=true) {
 			//set vars
 			$type = 'ERROR';
 			$severity = method_exists($e, 'getSeverity') ? $e->getSeverity() : 0;
@@ -1949,10 +2129,9 @@ namespace Prototypr {
 				//build error message
 				$errMsg = 'PHP ' . $error['type'] . ': ' . $error['message'] . ' in ' . $error['file'] . ' on line ' . $error['line'];
 				$errMsgLog = $errMsg . ' (' . $this->config['method'] . ' ' . $this->config['url'] . ')';
-				//php error log
-				error_log($errMsgLog);
-				//app log error
-				$this->log('errors', $errMsgLog);
+				//Private app log + canonical PHP error log. Shutdown fatals pass
+				//$nativeError=false because PHP has already emitted them itself.
+				$this->writeLog('errors', $errMsgLog, $nativeError);
 				//display error?
 				if($error['display']) {
 					//use callable?
@@ -2003,8 +2182,16 @@ namespace Prototypr {
 						$this->$k = $v;
 						continue;
 					}
-					//loop through array
+					//merge array
 					foreach($v as $a => $b) {
+						//append numeric values
+						if(is_int($a)) {
+							if(!in_array($b, $this->$k, true)) {
+								$this->{$k}[] = $b;
+							}
+							continue;
+						}
+						//replace keyed value
 						$this->$k[$a] = $b;
 					}
 				}
@@ -2026,16 +2213,32 @@ namespace Prototypr {
 	trait ExtendTrait {
 
 		protected $__calls = [];
+		protected $__callPublic = [];
+		protected $__callDepth = 0;
+		protected $__props = [];
+		protected $__propPublic = [];
 
 		public function __call($method, array $args) {
-			//set vars
-			$callback = isset($this->__calls[$method]) ? $this->__calls[$method] : null;
-			//has callback?
+			$callback = $this->__extendCallback($method);
 			if($callback) {
 				return $callback(...$args);
 			}
-			//not found
 			throw new \Exception("Method $method not found");
+		}
+
+		protected function __extendCallback($method) {
+			if(!isset($this->__calls[$method]) || (empty($this->__callPublic[$method]) && !$this->__callDepth)) {
+				return null;
+			}
+
+			return function(...$args) use($method) {
+				$this->__callDepth++;
+				try {
+					return $this->__calls[$method](...$args);
+				} finally {
+					$this->__callDepth--;
+				}
+			};
 		}
 
 		public final function extend($method, $callable = null) {
@@ -2057,41 +2260,46 @@ namespace Prototypr {
 				], $opts);
 				//reflection class
 				$ref = new \ReflectionClass($class);
+				$defaults = $ref->getDefaultProperties();
+				foreach($ref->getProperties() as $rp) {
+					if($rp->isStatic() || property_exists($target, $rp->getName())) {
+						continue;
+					}
+					$name = $rp->getName();
+					$this->__props[$name] = array_key_exists($name, $defaults) ? $defaults[$name] : null;
+					$this->__propPublic[$name] = ($rp->isPublic() || $opts['private'])
+						&& ($opts['inherited'] || $class === $rp->getDeclaringClass()->name);
+				}
 				//loop through methods
 				foreach($ref->getMethods() as $rm) {
 					//get name
 					$method = $rm->getName();
-					//skip non-whitelist method?
-					if($opts['whitelist'] && !in_array($method, $opts['whitelist'])) {
-						continue;
-					}
 					//skip magic method?
 					if(!$opts['magic'] && strpos($method, '__') === 0) {
 						continue;
 					}
-					//skip private method?
-					if(!$opts['private'] && !$rm->isPublic()) {
-						continue;
-					}
-					//skip inherited method?
-					if(!$opts['inherited'] && $class !== $rm->getDeclaringClass()->name) {
-						continue;
-					}
 					//skip existing method?
-					if(!$opts['existing'] && method_exists($target, $method)) {
+					if($rm->isPublic() && !$opts['existing'] && method_exists($target, $method)) {
 						continue;
 					}
 					//add to array
-					$ext[$method] = [ $class, $method ];
+					$ext[$method] = [
+						[ $rm->getDeclaringClass()->name, $method ],
+						($rm->isPublic() || $opts['private'])
+							&& ($opts['inherited'] || $class === $rm->getDeclaringClass()->name)
+							&& (!$opts['whitelist'] || in_array($method, $opts['whitelist'])),
+						$rm->getDeclaringClass()->name,
+					];
 				}
 			} else {
-				$ext[$method] = $callable;
+				$ext[$method] = [ $callable, true, null ];
 			}
 			//loop through extensions
-			foreach($ext as $method => $callable) {
+			foreach($ext as $method => $data) {
 				//can add callable?
-				if($callable = Meta::closure($callable, $target)) {
+				if($callable = Meta::closure($data[0], $this, $data[2])) {
 					$this->__calls[$method] = $callable;
+					$this->__callPublic[$method] = $data[1];
 				}
 			}
 		}

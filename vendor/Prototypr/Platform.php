@@ -44,8 +44,7 @@ class Platform {
 			//set loaded
 			$this->set('loaded', 'wordpress');
 			//wrap $wpdb in proxy
-			$proxy = new Proxy($GLOBALS['wpdb']);
-			$proxy->extend('Prototypr\Db');
+			$proxy = $this->wordpressDb($GLOBALS['wpdb']);
 			//update DB service
 			$this->kernel->service('db', $proxy);
 			//update base url
@@ -87,6 +86,25 @@ class Platform {
 		}
 		//return
 		return true;
+	}
+
+	protected function wordpressDb($wpdb) {
+		$proxy = new Proxy($wpdb, $this->kernel);
+		$proxy->extend('Prototypr\Db');
+
+		//wpdb already owns these methods, so route only their table argument
+		//through the shared Db resolver before delegating to the native method.
+		foreach([ 'insert', 'replace', 'update', 'delete' ] as $method) {
+			if(!method_exists($wpdb, $method)) {
+				continue;
+			}
+			$proxy->extend($method, function($table, ...$args) use($method) {
+				$table = $this->table($table);
+				return $this->__target()->$method($table, ...$args);
+			});
+		}
+
+		return $proxy;
 	}
 
 }

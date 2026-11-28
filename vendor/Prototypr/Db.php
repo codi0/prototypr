@@ -8,6 +8,18 @@ class PDOStatement extends \PDOStatement {
 
 }
 
+class DbException extends \PDOException {
+
+	public $debug = [];
+
+	public function __construct(\PDOException $previous) {
+		parent::__construct($previous->getMessage(), 0, $previous);
+		$this->code = $previous->getCode();
+		$this->errorInfo = $previous->errorInfo;
+	}
+
+}
+
 class Db extends \PDO {
 
 	protected $driver = 'mysql';
@@ -15,6 +27,8 @@ class Db extends \PDO {
 	protected $name = '';
 	protected $user = '';
 	protected $pass = '';
+	protected $prefix = '';
+	protected $base_prefix = '';
 	protected $options = [];
 
 	protected $num_rows = 0;
@@ -23,8 +37,15 @@ class Db extends \PDO {
 
 	protected $num_queries = 0;
 	protected $queries = [];
+	protected $query_cache = [];
+	protected $migrate_checked = [];
 
-	public function __construct($dsn, $username=null, $password=null, array $options=null) {
+	protected $transaction_depth = 0;
+	protected $transaction_rollback = false;
+	protected $transaction_error = null;
+	protected $after_transaction = [];
+
+	public function __construct($dsn, $username=null, $password=null, ?array $options=null) {
 		//set opts?
 		if(is_array($dsn)) {
 			//loop through array
@@ -55,6 +76,18 @@ class Db extends \PDO {
 		}
 		//not found
 		return NULL;
+	}
+
+	public function table($table) {
+		$prefix = isset($this->prefix) ? (string) $this->prefix : '';
+		$basePrefix = isset($this->base_prefix) && $this->base_prefix !== ''
+			? (string) $this->base_prefix
+			: $prefix;
+		return str_replace(
+			[ '{prefix}', '{base_prefix}' ],
+			[ $prefix, $basePrefix ],
+			(string) $table
+		);
 	}
 
 	public function schema($schema) {
@@ -94,8 +127,94 @@ class Db extends \PDO {
 		return true;
 	}
 
+	public function migrate($name, array $migrations) {
+		//validate migration name
+		$name = trim((string) $name);
+		if(!$name || strlen($name) > 191) {
+			throw new \InvalidArgumentException('Migration name must be between 1 and 191 characters');
+		}
+
+		//validate and order migration steps
+		$steps = [];
+		foreach($migrations as $version => $callback) {
+			if(!is_int($version) && !(is_string($version) && ctype_digit($version))) {
+				throw new \InvalidArgumentException('Migration versions must be positive integers');
+			}
+			$version = (int) $version;
+			if($version < 1) {
+				throw new \InvalidArgumentException('Migration versions must be positive integers');
+			}
+			if(!is_callable($callback)) {
+				throw new \InvalidArgumentException("Migration version {$version} must be callable");
+			}
+			$steps[$version] = $callback;
+		}
+		if(!$steps) {
+			return true;
+		}
+		ksort($steps, SORT_NUMERIC);
+
+		//migration state lives in the database being migrated
+		$table = $this->table('{prefix}prototypr_migrations');
+		if(!preg_match('/^[a-zA-Z0-9_]+$/', $table)) {
+			throw new \RuntimeException('Invalid database table prefix for migrations');
+		}
+
+		//ensure migration state table exists
+		if(empty($this->migrate_checked[$table])) {
+			$sql = "CREATE TABLE IF NOT EXISTS `{$table}` (
+				`name` varchar(191) NOT NULL,
+				`version` bigint unsigned NOT NULL DEFAULT 0,
+				`date_updated` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+				PRIMARY KEY (`name`)
+			)";
+			if($this->query($sql) === false) {
+				throw new \RuntimeException("Could not create migration state table {$table}");
+			}
+			$this->migrate_checked[$table] = true;
+		}
+
+		$current = (int) $this->get_var($this->prepare(
+			"SELECT `version` FROM `{$table}` WHERE `name` = %s LIMIT 1",
+			$name
+		));
+		$expected = $current + 1;
+
+		//run pending steps in order; callbacks must be safe to retry
+		foreach($steps as $version => $callback) {
+			if($version <= $current) {
+				continue;
+			}
+			if($version !== $expected) {
+				throw new \RuntimeException("Missing migration version {$expected} for {$name}");
+			}
+
+			if($callback() === false) {
+				return false;
+			}
+
+			//never let a slower concurrent runner move migration state backwards
+			$sql = $this->prepare(
+				"INSERT INTO `{$table}` (`name`, `version`) VALUES (%s, %d)
+				 ON DUPLICATE KEY UPDATE
+				 `version` = GREATEST(`version`, %d),
+				 `date_updated` = CURRENT_TIMESTAMP",
+				$name,
+				$version,
+				$version
+			);
+			if($this->query($sql) === false) {
+				throw new \RuntimeException("Could not persist migration version {$version} for {$name}");
+			}
+
+			$current = $version;
+			$expected = $current + 1;
+		}
+
+		return true;
+	}
+
 	public function cache($method, $query, $params = []) {
-		static $_cache = [];
 		//set vars
 		$s = null;
 		//params to array?
@@ -111,10 +230,16 @@ class Db extends \PDO {
 			$params = array_merge($s->params, $params);
 		}
 		//generate cache ID
-		$id = $query . $method . http_build_query($params);
-		$id = md5(preg_replace('/\s+/', '', $id));
+		//The SQL is keyed exactly as written. Whitespace used to be stripped from
+		//the whole key, which also removed it from inside string literals, so two
+		//different queries ('Acme Ltd' and 'AcmeLtd') shared one cached result.
+		//The cache belongs to this connection instance. A function-static cache
+		//cannot safely be namespaced with spl_object_id(): PHP may reuse an object
+		//ID after the old connection is destroyed, exposing its cached result to a
+		//later connection in the same request.
+		$id = md5($method . "\n" . $query . "\n" . http_build_query($params));
 		//execute query?
-		if(!isset($_cache[$id])) {
+		if(!isset($this->query_cache[$id])) {
 			//prepare statement?
 			if(!$s && $params) {
 				$s = $this->prepare($query, $params);
@@ -122,10 +247,10 @@ class Db extends \PDO {
 				$s = $query;
 			}
 			//run query
-			$_cache[$id] = $this->$method($s);
+			$this->query_cache[$id] = $this->$method($s);
 		}
 		//return
-		return $_cache[$id];
+		return $this->query_cache[$id];
 	}
 
 	public function get_var($query, $column_offset = 0, $row_offset = 0) {
@@ -141,10 +266,10 @@ class Db extends \PDO {
 		if($s = $this->query($query, $params)) {
 			$res = $s->fetchColumn($column_offset);
 		}
-		//set num rows
-		$this->num_rows = $res ? 1 : 0;
+		//fetchColumn() returns false when no row exists; zero is a valid scalar
+		$this->num_rows = ($res === false) ? 0 : 1;
 		//return
-		return $res ?: NULL;
+		return ($res === false) ? NULL : $res;
 	}
 
 	public function get_row($query, $output_type = NULL, $row_offset = 0) {
@@ -252,9 +377,10 @@ class Db extends \PDO {
 				$time = microtime(true);
 				$s->execute($params);
 				$time = microtime(true) - $time;
-			} catch(\Exception $e) {
-				$e->debug = [ 'Query' => $s->queryString, 'Params' => $params ];
-				throw $e;
+			} catch(\PDOException $e) {
+				$error = new DbException($e);
+				$error->debug = [ 'Query' => $s->queryString, 'Params' => $params ];
+				throw $error;
 			}
 			//log query
 			$this->num_queries++;
@@ -269,6 +395,7 @@ class Db extends \PDO {
 	}
 
 	public function insert($table, array $data, $format = NULL) {
+		$table = $this->table($table);
 		//set vars
 		$params = [];
 		$fieldsSql = $this->arr2fields($data);
@@ -282,6 +409,7 @@ class Db extends \PDO {
 	}
 
 	public function replace($table, array $data, $format = NULL) {
+		$table = $this->table($table);
 		//set vars
 		$params = [];
 		$fieldsSql = $this->arr2fields($data);
@@ -295,20 +423,36 @@ class Db extends \PDO {
 	}
 
 	public function upsert($table, array $data, $format = NULL) {
-		//set vars
-		$params = [];
-		$fieldsSql = $this->arr2fields($data);
-		$valuesSql = $this->arr2params($data);
-		$updateSql = $this->arr2where($data, ', ', $params);
-		//create sql
-		$sql = "INSERT INTO `$table` ($fieldsSql) VALUES ($valuesSql) ON DUPLICATE KEY UPDATE $updateSql";
-		//execute query
-		$s = $this->query($sql, $params);
-		//return
-		return $s ? $this->rows_affected : false;
+		$table = $this->table($table);
+		if(!$data) {
+			return false;
+		}
+
+		$formats = is_array($format) ? array_values($format) : [];
+		$defaultFormat = is_string($format) ? $format : '%s';
+		$fields = [];
+		$placeholders = [];
+
+		foreach(array_keys($data) as $index => $field) {
+			$fields[] = "`{$field}`";
+			$placeholders[] = $formats[$index] ?? $defaultFormat;
+		}
+
+		$fieldsSql = implode(', ', $fields);
+		$valuesSql = implode(', ', $placeholders);
+		$updateSql = implode(', ', array_map(function($field) {
+			return "{$field} = VALUES({$field})";
+		}, $fields));
+
+		$sql = "INSERT INTO `{$table}` ({$fieldsSql}) VALUES ({$valuesSql}) ON DUPLICATE KEY UPDATE {$updateSql}";
+		$sql = $this->prepare($sql, array_values($data));
+		$result = $this->query($sql);
+
+		return $result !== false ? $this->rows_affected : false;
 	}
 
 	public function update($table, array $data, array $where, $format = NULL, $where_format = NULL) {
+		$table = $this->table($table);
 		//set vars
 		$params = [];
 		$setSql = $this->arr2where($data, ', ', $params);
@@ -322,6 +466,7 @@ class Db extends \PDO {
 	}
 
 	public function delete($table, array $where, $where_format = NULL) {
+		$table = $this->table($table);
 		//set vars
 		$params = [];
 		$whereSql = $this->arr2where($where, ' AND ', $params);
@@ -331,6 +476,121 @@ class Db extends \PDO {
 		$s = $this->query($sql, $params);
 		//return
 		return $s ? $this->rows_affected : false;
+	}
+
+	public function transaction(callable $callback) {
+		$outermost = $this->transaction_depth === 0;
+		if($outermost) {
+			$this->transaction_rollback = false;
+			$this->transaction_error = null;
+			$this->after_transaction = [ 'commit' => [], 'rollback' => [] ];
+			if($this->query('START TRANSACTION') === false) {
+				throw new \RuntimeException('Could not start database transaction');
+			}
+		}
+
+		$this->transaction_depth++;
+		try {
+			$result = $callback();
+		} catch(\Throwable $e) {
+			$this->transaction_rollback = true;
+			if(!$this->transaction_error) {
+				$this->transaction_error = $e;
+			}
+			$this->transaction_depth--;
+
+			if($outermost) {
+				$error = $this->transaction_error ?: $e;
+				$this->rollbackTransaction();
+				$this->finishTransaction('rollback');
+				throw $error;
+			}
+
+			throw $e;
+		}
+		$this->transaction_depth--;
+
+		if(!$outermost) {
+			return $result;
+		}
+
+		if($this->transaction_rollback) {
+			$error = $this->transaction_error ?: new \RuntimeException('Database transaction was marked for rollback');
+			$this->rollbackTransaction();
+			$this->finishTransaction('rollback');
+			throw $error;
+		}
+
+		try {
+			$committed = $this->query('COMMIT');
+		} catch(\Throwable $e) {
+			$this->rollbackTransaction();
+			$this->finishTransaction('rollback');
+			throw $e;
+		}
+		if($committed === false) {
+			$this->rollbackTransaction();
+			$this->finishTransaction('rollback');
+			throw new \RuntimeException('Could not commit database transaction');
+		}
+
+		$this->finishTransaction('commit');
+
+		return $result;
+	}
+
+	public function afterTransaction($mode, callable $callback) {
+		$mode = strtolower((string) $mode);
+		if(!in_array($mode, [ 'commit', 'rollback' ], true)) {
+			throw new \InvalidArgumentException('Invalid transaction outcome: ' . $mode);
+		}
+
+		if($this->transaction_depth > 0) {
+			$this->after_transaction[$mode][] = $callback;
+			return;
+		}
+
+		if($mode === 'commit') {
+			$this->runAfterTransaction($mode, $callback);
+		}
+	}
+
+	public function transactionActive() {
+		return $this->transaction_depth > 0;
+	}
+
+	protected function rollbackTransaction() {
+		try {
+			$this->query('ROLLBACK');
+		} catch(\Throwable $e) {
+			error_log('[Prototypr Db] rollback failed: ' . $e->getMessage());
+		}
+	}
+
+	protected function resetTransaction() {
+		$this->transaction_depth = 0;
+		$this->transaction_rollback = false;
+		$this->transaction_error = null;
+		$this->after_transaction = [];
+	}
+
+	protected function finishTransaction($mode) {
+		$callbacks = $this->after_transaction[$mode] ?? [];
+		if($mode === 'rollback') {
+			$callbacks = array_reverse($callbacks);
+		}
+		$this->resetTransaction();
+		foreach($callbacks as $callback) {
+			$this->runAfterTransaction($mode, $callback);
+		}
+	}
+
+	protected function runAfterTransaction($mode, callable $callback) {
+		try {
+			$callback();
+		} catch(\Throwable $e) {
+			error_log('[Prototypr Db] afterTransaction ' . $mode . ' callback failed: ' . $e->getMessage());
+		}
 	}
 
 	protected function arr2fields(array $data) {

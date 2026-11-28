@@ -509,7 +509,7 @@ class HtmlForm {
 		if($this->errors && $this->attr['method'] === 'post') {
 			$html .= '<script>' . "\n";
 			$html .= 'document.getElementById("' . $this->name . '-form").scrollIntoView();' . "\n";
-			$html .- '</script>' . "\n";
+			$html .= '</script>' . "\n";
 		}
 		//add after table
 		$html .= implode("\n", $this->html['after']);

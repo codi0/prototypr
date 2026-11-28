@@ -6,6 +6,7 @@ class Composer {
 
 	protected $packages;
 	protected $isProduction = true;
+	protected $retryAfter = 600; //seconds to wait after a failed sync before trying again
 
 	protected $baseDir;
 	protected $localPharPath = '%composer_dir%/composer.phar';
@@ -95,18 +96,42 @@ class Composer {
 		if(!$opts['force'] && $lockFileTime >= $composerFileTime) {
 			return null;
 		}
-		//run update
-		$res = $this->updateDeps();
-		//move to dir?
-		if($opts['dir']) {
-			$this->moveDeps($opts['dir']);
+		//failed recently? Wait before trying again, so an outage does not turn into
+		//a Composer run on every request
+		$failedFile = $this->env['COMPOSER_HOME'] . '/sync-failed';
+		if(!$opts['force'] && is_file($failedFile) && (time() - filemtime($failedFile)) < $this->retryAfter) {
+			return null;
 		}
-		//clear cache?
-		if($opts['clear']) {
-			$this->clearCache();
+		try {
+			//run update
+			$res = $this->updateDeps();
+			//move to dir?
+			if($opts['dir']) {
+				$this->moveDeps($opts['dir']);
+			}
+			//clear cache?
+			if($opts['clear']) {
+				$this->clearCache();
+			}
+		} catch(\Throwable $e) {
+			//An exception is still a failed sync. Record the same backoff marker as
+			//a non-zero Composer result, then preserve the original failure.
+			if(is_dir($this->env['COMPOSER_HOME'])) {
+				touch($failedFile);
+			}
+			throw $e;
 		}
-		//touch lock
-		touch($lockFile);
+		//touch lock, but only after a run that worked. Touching it after a failure created an
+		//empty lock: sync() then never retried, and requirePackage() found no packages listed
+		//and ran "composer require" on every request instead.
+		if(!empty($res['success'])) {
+			touch($lockFile);
+			if(is_file($failedFile)) {
+				unlink($failedFile);
+			}
+		} else if(is_dir($this->env['COMPOSER_HOME'])) {
+			touch($failedFile);
+		}
 		//return
 		return $res;
 	}
@@ -258,40 +283,47 @@ class Composer {
 		ignore_user_abort(true);
 		ini_set('memory_limit', '512M');
 		ini_set('max_execution_time', 0);
-		//create dir?
-		if(!is_dir($this->env['COMPOSER_HOME'])) {
-			mkdir($this->env['COMPOSER_HOME'], 0755, true);
+		try {
+			//create dir?
+			if(!is_dir($this->env['COMPOSER_HOME'])) {
+				mkdir($this->env['COMPOSER_HOME'], 0755, true);
+			}
+			//init composer?
+			if(!class_exists($this->composerClass)) {
+				$this->initDownload();
+				$this->initBootstrap();
+			}
+			//update argv
+			//built as a list, not joined and split on spaces: an install path containing a space
+			//was cut in two and Composer read the second half as the command name
+			$GLOBALS['argv'] = $_SERVER['argv'] = array_merge([ $this->localPharPath, $cmd ], array_values(array_filter($args, function($arg) {
+				return $arg !== null && $arg !== '';
+			})));
+			$GLOBALS['argc'] = $_SERVER['argc'] = count($_SERVER['argv']);
+			//start composer app
+			$app = new $this->composerClass;
+			//no exit allowed
+			$app->setAutoExit(false);
+			//run app
+			$code = $app->run();
+			//include autoloader
+			$this->incAutoloader();
+			//return
+			return [
+				'cmd' => $cmd,
+				'args' => $args,
+				'code' => (int) $code,
+				'success' => empty($code),
+			];
+		} finally {
+			//Composer temporarily owns process-wide CLI/runtime state. Restore it on
+			//success and on every Throwable so the host request is not contaminated.
+			$GLOBALS['argv'] = $_SERVER['argv'] = $tmpArgv;
+			$GLOBALS['argc'] = $_SERVER['argc'] = count($tmpArgv);
+			ignore_user_abort($ia);
+			ini_set('memory_limit', $ml);
+			ini_set('max_execution_time', $tl);
 		}
-		//init composer?
-		if(!class_exists($this->composerClass)) {
-			$this->initDownload();
-			$this->initBootstrap();
-		}
-		//update argv
-		$GLOBALS['argv'] = $_SERVER['argv'] = explode(' ', $this->localPharPath . ' ' . $cmd . ($args ? ' ' . implode(' ', $args) : ''));
-		$GLOBALS['argc'] = $_SERVER['argc'] = count($_SERVER['argv']);
-		//start composer app
-		$app = new $this->composerClass;
-		//no exit allowed
-		$app->setAutoExit(false);
-		//run app
-		$code = $app->run();
-		//include autoloader
-		$this->incAutoloader();
-		//reset argv
-		$GLOBALS['argv'] = $_SERVER['argv'] = $tmpArgv;
-		$GLOBALS['argc'] = $_SERVER['argc'] = count($tmpArgv);
-		//reset limits
-		ignore_user_abort($ia);
-		ini_set('memory_limit', $ml);
-		ini_set('max_execution_time', $tl);
-		//return
-		return [
-			'cmd' => $cmd,
-			'args' => $args,
-			'code' => (int) $code,
-			'success' => empty($code),
-		];
 	}
 
 	protected function initDownload() {

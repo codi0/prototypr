@@ -69,7 +69,7 @@ class Model {
 		//filter value
 		$val = $this->onFilter($key, $val);
 		//update value?
-		if($this->__meta['props'][$key]['value'] != $val) {
+		if(!$this->__same($this->__meta['props'][$key]['value'], $val)) {
 			//cache old value
 			$oldVal = $this->__meta['props'][$key]['value'];
 			//set new value
@@ -81,6 +81,26 @@ class Model {
 				$this->kernel->orm->onChange($this, $key, $oldVal, $val);
 			}
 		}
+	}
+
+	//Is a new value the same as the one already held?
+	//
+	//This was a loose !=, under which '01234567' equals '1234567', '1.0' equals '1' and 0 equals '':
+	//the change was dropped, nothing was written and save() still reported success. Scalars are
+	//now compared as strings, so 5 and '5' are still the same value (form input against a number
+	//read from the database) but two different strings never are. Null only equals null.
+	private function __same($a, $b) {
+		//both scalar or null?
+		if((is_scalar($a) || is_null($a)) && (is_scalar($b) || is_null($b))) {
+			if(is_null($a) || is_null($b)) {
+				return is_null($a) && is_null($b);
+			}
+			if(is_bool($a)) $a = (int) $a;
+			if(is_bool($b)) $b = (int) $b;
+			return (string) $a === (string) $b;
+		}
+		//arrays and objects
+		return $a === $b;
 	}
 
 	public final function id() {
@@ -161,6 +181,10 @@ class Model {
 		foreach($this->__meta['relations'] as $prop => $meta) {
 			//get relation
 			$rel = $this->$prop;
+			//an untouched lazy relation has nothing to validate, and asking would load it
+			if($rel instanceof Proxy && !$rel->__resolved()) {
+				continue;
+			}
 			//can validate?
 			if($meta['onValidate'] && $rel) {
 				//is relation valid?
@@ -182,9 +206,12 @@ class Model {
 			//start hydrating
 			$this->__meta['hydrating'] = true;
 			//hydrate data
-			$this->kernel->orm->hydrate($this, $where);
-			//finish hydrating
-			$this->__meta['hydrating'] = false;
+			try {
+				$this->kernel->orm->hydrate($this, $where);
+			} finally {
+				//finish hydrating, also when the query throws: left set, later changes were not recorded
+				$this->__meta['hydrating'] = false;
+			}
 		}
 		//return
 		return $this->id();
@@ -220,10 +247,7 @@ class Model {
 				//set vars
 				$tmp = [];
 				$field = isset($opts['relFields'][$prop]) ? $opts['relFields'][$prop] : $prop;
-				//is proxy?
-				if($rel instanceof Proxy) {
-					$rel = $rel->__target();
-				}
+				//a lazy relation stays unloaded unless there is data for it below
 				//loop through data
 				foreach($data as $k => $v) {
 					//skip field?
@@ -267,9 +291,10 @@ class Model {
 		}
 		//set vars
 		$method = $delete ? 'delete' : 'save';
+		$persistMethod = $delete ? 'remove' : 'persist';
 		$hook = 'on' . ($delete ? 'Delete' : 'Save');
 		//data saved?
-		if(!$id = $this->kernel->orm->$method($this)) {
+		if(!$id = $this->kernel->orm->$persistMethod($this)) {
 			$this->addError('unknown', 'Unable to ' . $method . ' record. Please try again.');
 			return false;
 		}
@@ -277,25 +302,41 @@ class Model {
 		if(!$this->__meta['processing']) {
 			//start saving
 			$this->__meta['processing'] = true;
-			//check relations
-			foreach($this->__meta['relations'] as $prop => $meta) {
-				//get relation
-				$rel = $this->$prop;
-				//can save?
-				if($meta[$hook] && $rel) {
-					//save relation?
-					if(!$rel->$method()) {
-						//set errors
-						foreach($rel->errors() as $k => $v) {
-							$this->addError($k, $v);
+			try {
+				//check relations
+				foreach($this->__meta['relations'] as $prop => $meta) {
+					//get relation
+					$rel = $this->$prop;
+					//A lazy relation nobody has touched has nothing to save. Calling save on it
+					//loaded it first, and when its key was empty or pointed at a deleted row the
+					//load produced a blank model, which was then inserted as a new row.
+					if($rel instanceof Proxy && !$rel->__resolved()) {
+						continue;
+					}
+					//can save?
+					if($meta[$hook] && $rel) {
+						//save relation?
+						if(!$rel->$method()) {
+							//set errors
+							$relErrors = $rel->errors();
+							foreach($relErrors as $k => $v) {
+								$this->addError($k, $v);
+							}
+							//A collection reports a child it could not save or delete without
+							//any error text of its own. Without one here the parent's result
+							//was unchanged and the failure went unseen.
+							if(!$relErrors && $rel instanceof ModelCollection) {
+								$this->addError($prop, 'Unable to ' . $method . ' related records. Please try again.');
+							}
 						}
 					}
 				}
+				//save hook
+				$this->$hook();
+			} finally {
+				//finish saving, also when a hook throws: left set, the next save skipped relations and hooks
+				$this->__meta['processing'] = false;
 			}
-			//save hook
-			$this->$hook();
-			//finish saving
-			$this->__meta['processing'] = false;
 		}
 		//return
 		return $this->__meta['errors'] ? false : ($delete ? true : $id);
@@ -349,7 +390,8 @@ class Model {
 		}
 		//cast by type
 		if($type === 'string') {
-			$val = trim($val ?: '');
+			//a string is kept as given ('0' is a value); other empty values still become ''
+			$val = is_string($val) ? trim($val) : trim($val ?: '');
 		} else if($type === 'integer') {
 			$val = $val ?: 0;
 		} else if($type === 'double') {
@@ -420,7 +462,9 @@ class Model {
 				'model' => null,
 				'where' => [],
 				'type' => 'hasOne',
-				'lazy' => true,
+				'through' => null,
+				'localKey' => null,
+				'foreignKey' => null,
 				'onSet' => true,
 				'onValidate' => true,
 				'onSave' => true,

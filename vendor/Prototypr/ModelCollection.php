@@ -7,7 +7,12 @@ class ModelCollection extends \ArrayObject {
 	protected $orm;
 	protected $name = '';
 	protected $conditions = [];
+	protected $ownerKeys = [];
 	protected $loaded = false;
+	protected $loadOpts = [];
+	protected $loader = null;
+	protected $sync = null;
+	protected $unlink = null;
 	
 	use ConstructTrait;
 
@@ -32,6 +37,10 @@ class ModelCollection extends \ArrayObject {
 
 	public function name() {
 		return $this->name;
+	}
+
+	public function isLoaded() {
+		return $this->loaded;
 	}
 
 	public function toArray() {
@@ -134,10 +143,8 @@ class ModelCollection extends \ArrayObject {
 		if(!is_array($prop)) {
 			$prop = [ $prop => $val ];
 		}
-		//store as conditions?
-		if(!$this->conditions) {
-			$this->conditions = $prop;
-		}
+		//update relation conditions
+		$this->conditions = array_merge($this->conditions, $prop);
 		//lazy load
 		$this->lazyLoad();
 		//loop through models
@@ -152,30 +159,74 @@ class ModelCollection extends \ArrayObject {
 	}
 
 	public function save() {
+		//set vars
+		$res = true;
 		//should save?
 		if($this->loaded) {
 			//loop through models
 			foreach($this as $model) {
-				$this->orm->save($model);
+				//Any child that was asked to persist must report failure to the
+				//collection. Silently accepting a failed new child lets the parent
+				//report success even though a required relation was never written.
+				if($this->orm->save($model) === false) {
+					$res = false;
+				}
+			}
+			//sync relation membership?
+			if($res && $this->sync && call_user_func($this->sync, $this->getArrayCopy()) === false) {
+				$res = false;
 			}
 		}
 		//return
-		return true;
+		return $res;
 	}
 
 	public function delete($model=null) {
+		//relation collection with unlink semantics?
+		if($this->unlink) {
+			//unlink everything without loading the targets first
+			if(!$model) {
+				if(call_user_func($this->unlink, null) === false) {
+					return false;
+				}
+				$this->exchangeArray([]);
+				$this->loaded = true;
+				return true;
+			}
+			//load so object identity can be matched as normal
+			$this->lazyLoad();
+			foreach($this->getArrayCopy() as $key => $val) {
+				if($model === $val) {
+					if(call_user_func($this->unlink, $val) === false) {
+						return false;
+					}
+					unset($this[$key]);
+					break;
+				}
+			}
+			return true;
+		}
+		//set vars
+		$res = true;
 		//lazy load
 		$this->lazyLoad();
-		//loop through models
-		foreach($this as $key => $val) {
+		//loop through a copy: removing entries from the collection while walking
+		//it skipped every other model
+		foreach($this->getArrayCopy() as $key => $val) {
 			//match found?
 			if(!$model || $model === $val) {
-				unset($this[$key]);
-				$val->delete();
+				//A model leaves the collection only once it is known to be deleted.
+				//One that could not be deleted stays, so the collection still
+				//matches the database and the delete can be tried again.
+				if($val->delete()) {
+					unset($this[$key]);
+				} else {
+					$res = false;
+				}
 			}
 		}
 		//return
-		return true;
+		return $res;
 	}
 
 	public function offsetIsset($key) {
@@ -229,17 +280,51 @@ class ModelCollection extends \ArrayObject {
 
 	protected function lazyLoad() {
 		//stop here?
-		if(!$this->conditions || $this->loaded) {
+		if($this->loaded) {
 			return;
 		}
-		//update flag
-		$this->loaded = true;
-		//get collection as array
-		$models = $this->orm->loadCollection($this->name, $this->conditions, false);
-		//loop through models
-		foreach($models as $m) {
-			$this[] = $this->createModel($m);
+		//custom relation loader?
+		if($this->loader) {
+			$models = (array) call_user_func($this->loader);
+		} else {
+			//nothing to load?
+			if(!$this->conditions) {
+				return;
+			}
+			//A relation whose owner has no identity yet has no rows: do not ask
+			//the database for children of "owner 0". Not marked as loaded, so the
+			//collection loads normally once the owner is saved or hydrated and
+			//its identity is injected. A zero in any other condition still queries.
+			if($this->ownerUnidentified()) {
+				return;
+			}
+			//get collection as array
+			$models = $this->orm->loadCollection($this->name, $this->conditions, array_merge(
+				$this->loadOpts,
+				[ 'wrap' => false ]
+			));
 		}
+		//createModel/offsetSet must see the collection as loaded while materialising
+		$this->loaded = true;
+		try {
+			foreach($models as $model) {
+				$this[] = $this->createModel($model);
+			}
+		} catch(\Throwable $e) {
+			$this->exchangeArray([]);
+			$this->loaded = false;
+			throw $e;
+		}
+	}
+
+	protected function ownerUnidentified() {
+		foreach($this->ownerKeys as $key) {
+			$val = $this->conditions[$key] ?? null;
+			if($val === null || $val === '' || $val === false || $val === 0 || $val === '0') {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	protected function createModel($model) {
