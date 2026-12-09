@@ -324,7 +324,7 @@ namespace Prototypr {
 				//log server error?
 				if(!$this->_serverErrorLogged && is_numeric($httpCode) && ($httpCode < 100 || $httpCode >= 500)) {
 					//build error message
-					$errMsg = 'HTTP SERVER: Unexpected response code ' . $httpCode . ' | ' . $this->config['method'] . ' ' . $this->config['url'];
+					$errMsg = 'WARNING: Unexpected HTTP Server response code ' . $httpCode . ' | ' . $this->config['method'] . ' ' . $this->config['url'];
 					//app log error
 					$this->log('errors', $errMsg);
 				}
@@ -1056,11 +1056,8 @@ namespace Prototypr {
 			return true;
 		}
 
-		public function log($name, $data='%%null%%') {
-			return $this->writeLog($name, $data, true);
-		}
-
-		protected function writeLog($name, $data='%%null%%', $nativeError=true) {
+		//Log application data and optionally mirror errors to PHP's native error log.
+		public function log($name, $data='%%null%%', $nativeError=true) {
 			//Errors are application-level operational signals as well as private
 			//Prototypr logs. Mirror them to PHP's configured error_log so host-level
 			//monitoring can observe one canonical stream. Do this before adding the
@@ -1463,7 +1460,7 @@ namespace Prototypr {
 			], parse_url($opts['url']) ?: []);
 			//nothing to connect to? (parse_url() returns false on a malformed url)
 			if(!$parse['host']) {
-				$this->log('errors', 'HTTP CLIENT: Invalid url | ' . $opts['method'] . ' ' . $opts['url']);
+				$this->log('errors', 'WARNING: Invalid HTTP Client url | ' . $opts['method'] . ' ' . $opts['url']);
 				return '';
 			}
 			//is ssl?
@@ -1525,7 +1522,7 @@ namespace Prototypr {
 			//A read that timed out has only part of the response. It used to be returned as if
 			//complete, typically a 200 with an empty or cut-off body. Treat it as no response.
 			if($timedOut) {
-				$this->log('errors', 'HTTP CLIENT: Timed out after ' . $opts['timeout'] . 's | ' . $opts['method'] . ' ' . $opts['url']);
+				$this->log('errors', 'WARNING: HTTP Client timed out after ' . $opts['timeout'] . 's | ' . $opts['method'] . ' ' . $opts['url']);
 				return '';
 			}
 			//parse response?
@@ -1543,7 +1540,7 @@ namespace Prototypr {
 				$headers = $parseHeaders($headers);
 				//shorter than the server said it would be? Then the connection dropped part-way.
 				if(isset($headers['content-length']) && is_numeric($headers['content-length']) && strlen((string) $body) < (int) $headers['content-length']) {
-					$this->log('errors', 'HTTP CLIENT: Incomplete response (' . strlen((string) $body) . ' of ' . (int) $headers['content-length'] . ' bytes) | ' . $opts['method'] . ' ' . $opts['url']);
+					$this->log('errors', 'WARNING: Incomplete HTTP Client response (' . strlen((string) $body) . ' of ' . (int) $headers['content-length'] . ' bytes) | ' . $opts['method'] . ' ' . $opts['url']);
 					return '';
 				}
 				//auto redirect?
@@ -1593,7 +1590,7 @@ namespace Prototypr {
 					if($error = json_last_error()) {
 						//has error?
 						if($error != JSON_ERROR_NONE) {
-							$this->log('errors', 'HTTP CLIENT: Invalid json response | ' . $opts['method'] . ' ' . $opts['url']);
+							$this->log('errors', 'WARNING: Invalid HTTP Client json response | ' . $opts['method'] . ' ' . $opts['url']);
 						}
 					}
 				}
@@ -1605,7 +1602,7 @@ namespace Prototypr {
 				}
 				//log response error?
 				if(($status < 100 || $status >= 400) && $this->config('log_http_errors')) {
-					$this->log('errors', 'HTTP CLIENT: Unexpected response code ' . $status . ' | ' . $opts['method'] . ' ' . $opts['url']);
+					$this->log('errors', 'WARNING: Unexpected HTTP Client response code ' . $status . ' | ' . $opts['method'] . ' ' . $opts['url']);
 				}
 			}
 			//return
@@ -2129,9 +2126,7 @@ namespace Prototypr {
 				//build error message
 				$errMsg = 'PHP ' . $error['type'] . ': ' . $error['message'] . ' in ' . $error['file'] . ' on line ' . $error['line'];
 				$errMsgLog = $errMsg . ' (' . $this->config['method'] . ' ' . $this->config['url'] . ')';
-				//Private app log + canonical PHP error log. Shutdown fatals pass
-				//$nativeError=false because PHP has already emitted them itself.
-				$this->writeLog('errors', $errMsgLog, $nativeError);
+				$this->log('errors', $errMsgLog, $nativeError);
 				//display error?
 				if($error['display']) {
 					//use callable?
